@@ -441,8 +441,8 @@ private struct MessageRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                ForEach(Array(message.images.enumerated()), id: \.offset) { _, source in
-                    if let image = decodeImage(source) {
+                ForEach(message.images.indices, id: \.self) { index in
+                    if let image = decodeImage(message.images[index]) {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
