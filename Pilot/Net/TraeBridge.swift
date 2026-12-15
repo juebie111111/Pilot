@@ -56,6 +56,7 @@ final class TraeBridge: ObservableObject {
     private let cdp = CDPClient()
     private var pollTask: Task<Void, Never>?
     private var tick = 0
+    private var attempt = 0
     private var previousLastText = ""
     private var lastSentPrompt = ""
     private let defaults = UserDefaults.standard
@@ -97,6 +98,9 @@ final class TraeBridge: ObservableObject {
         stopPolling()
         cdp.disconnect()
 
+        attempt += 1
+        let current = attempt
+
         let targetHost = normalizedHost
         guard !targetHost.isEmpty else {
             state = .failed("先填写电脑的 IP 地址")
@@ -111,6 +115,7 @@ final class TraeBridge: ObservableObject {
 
         do {
             let targets = try await TraeDiscovery.targets(host: targetHost, port: portValue)
+            guard attempt == current else { return }
             guard let target = TraeDiscovery.pick(targets) else {
                 throw CDPError.rpc("TRAE 已启动，但没有找到可控制的页面")
             }
@@ -125,17 +130,23 @@ final class TraeBridge: ObservableObject {
             guard let wsURL = URL(string: wsString) else { throw CDPError.badURL }
 
             try await cdp.connect(to: wsURL)
+            guard attempt == current else {
+                cdp.disconnect()
+                return
+            }
             state = .connected
             pageTitle = target.title ?? "TRAE"
             startPolling()
             await refreshState()
         } catch {
+            guard attempt == current else { return }
             cdp.disconnect()
             state = .failed(error.localizedDescription)
         }
     }
 
     func disconnect() {
+        attempt += 1
         stopPolling()
         cdp.disconnect()
         state = .disconnected
@@ -195,6 +206,10 @@ final class TraeBridge: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshState()
+                self.tick += 1
+                if self.tick % 6 == 0 {
+                    await self.refreshSessions()
+                }
                 try? await Task.sleep(nanoseconds: 900_000_000)
             }
         }

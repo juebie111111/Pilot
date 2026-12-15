@@ -17,6 +17,11 @@ struct RootView: View {
         }
         .environmentObject(bridge)
         .animation(.smooth(duration: 0.25), value: bridge.state)
+        .task {
+            if bridge.state == .disconnected, !bridge.normalizedHost.isEmpty {
+                await bridge.connect()
+            }
+        }
     }
 }
 
