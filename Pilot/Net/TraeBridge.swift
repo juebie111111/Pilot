@@ -51,15 +51,19 @@ final class TraeBridge: ObservableObject {
     @Published private(set) var pageTitle = ""
     @Published private(set) var diagnostics = ""
     @Published private(set) var credits = ""
+    @Published private(set) var suggestions: [String] = []
+    @Published private(set) var everConnected = false
     @Published var host: String = ""
     @Published var port: String = "9222"
 
     private let cdp = CDPClient()
     private var pollTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var tick = 0
     private var attempt = 0
     private var previousLastText = ""
     private var lastSentPrompt = ""
+    private var streamGraceUntil = Date.distantPast
     private var imageCache: [String: String] = [:]
     private var lastWireMessages: [WireMessage] = []
     private let defaults = UserDefaults.standard
@@ -72,6 +76,28 @@ final class TraeBridge: ObservableObject {
                 guard let self, self.state.isConnected else { return }
                 self.stopPolling()
                 self.state = .failed(error?.localizedDescription ?? "电脑端的连接已断开")
+                self.beginAutoReconnect()
+            }
+        }
+    }
+
+    /// 回到前台或掉线时静默重连，不用再手动点连接。
+    func autoReconnect() async {
+        guard everConnected, !state.isConnected, !state.isBusy else { return }
+        guard !normalizedHost.isEmpty else { return }
+        await connect()
+    }
+
+    private func beginAutoReconnect() {
+        reconnectTask?.cancel()
+        guard everConnected else { return }
+        reconnectTask = Task { [weak self] in
+            for _ in 0..<8 {
+                guard let self, !Task.isCancelled else { return }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !self.state.isConnected else { return }
+                await self.connect()
+                if self.state.isConnected { return }
             }
         }
     }
@@ -112,7 +138,9 @@ final class TraeBridge: ObservableObject {
 
         saveSettings()
         state = .connecting
-        messages = []
+        if !everConnected {
+            messages = []
+        }
         previousLastText = ""
         lastSentPrompt = ""
 
@@ -138,6 +166,7 @@ final class TraeBridge: ObservableObject {
                 return
             }
             state = .connected
+            everConnected = true
             pageTitle = target.title ?? "TRAE"
             startPolling()
             await refreshState()
@@ -167,58 +196,80 @@ final class TraeBridge: ObservableObject {
         guard !trimmed.isEmpty else { return }
         guard state.isConnected else { throw CDPError.notConnected }
 
-        guard let focusJSON = try await evaluate(TraeJS.focusComposer),
-              let focus = decode(FocusResult.self, from: focusJSON),
-              focus.ok, let x = focus.x, let y = focus.y else {
-            throw CDPError.rpc("没有找到 TRAE 的输入框，请确认电脑上对话面板已经打开")
-        }
+        // 先乐观上屏，点击发送后界面立刻有反馈，不等电脑端。
+        let localID = "local-send"
+        messages.removeAll { $0.id == localID }
+        messages.append(ChatMessage(id: localID, role: .user, text: trimmed))
+        isStreaming = true
 
-        let click: [String: Any] = ["x": x, "y": y, "button": "left", "clickCount": 1]
-        var press = click; press["type"] = "mousePressed"
-        var release = click; release["type"] = "mouseReleased"
-        _ = try await cdp.send("Input.dispatchMouseEvent", press, timeout: 5)
-        _ = try await cdp.send("Input.dispatchMouseEvent", release, timeout: 5)
-        _ = try await cdp.send("Input.insertText", ["text": trimmed], timeout: 5)
-
-        var sent = false
-        for _ in 0..<9 {
-            try await Task.sleep(nanoseconds: 180_000_000)
-            if let json = try? await evaluate(TraeJS.clickSend),
-               let data = json.data(using: .utf8),
-               let result = try? JSONDecoder().decode(ClickResult.self, from: data),
-               result.ok {
-                sent = true
-                break
+        do {
+            guard let focusJSON = try await evaluate(TraeJS.focusComposer),
+                  let focus = decode(FocusResult.self, from: focusJSON),
+                  focus.ok, let x = focus.x, let y = focus.y else {
+                throw CDPError.rpc("没有找到 TRAE 的输入框，请确认电脑上对话面板已经打开")
             }
-            if Task.isCancelled { break }
-        }
-        if !sent {
-            try await pressEnter()
-        }
 
-        try await Task.sleep(nanoseconds: 650_000_000)
-        if let json = try? await evaluate(TraeJS.composerLength),
-           let data = json.data(using: .utf8),
-           let result = try? JSONDecoder().decode(ComposerLength.self, from: data),
-           result.length > 0 {
-            throw CDPError.rpc("消息没有发到电脑上，请再点一次发送")
+            let click: [String: Any] = ["x": x, "y": y, "button": "left", "clickCount": 1]
+            var press = click; press["type"] = "mousePressed"
+            var release = click; release["type"] = "mouseReleased"
+            _ = try await cdp.send("Input.dispatchMouseEvent", press, timeout: 5)
+            _ = try await cdp.send("Input.dispatchMouseEvent", release, timeout: 5)
+            _ = try await cdp.send("Input.insertText", ["text": trimmed], timeout: 5)
+
+            var sent = false
+            for _ in 0..<12 {
+                try await Task.sleep(nanoseconds: 40_000_000)
+                if let json = try? await evaluate(TraeJS.clickSend),
+                   let data = json.data(using: .utf8),
+                   let result = try? JSONDecoder().decode(ClickResult.self, from: data),
+                   result.ok {
+                    sent = true
+                    break
+                }
+                if Task.isCancelled { break }
+            }
+            if !sent {
+                try await pressEnter()
+            }
+        } catch {
+            messages.removeAll { $0.id == localID }
+            isStreaming = false
+            throw error
         }
 
         lastSentPrompt = trimmed
-        messages.append(ChatMessage(id: "local", role: .user, text: trimmed))
-        isStreaming = true
-        await refreshState()
+        streamGraceUntil = Date().addingTimeInterval(3)
     }
 
     func stopGenerating() async {
         guard state.isConnected else { return }
+        isStreaming = false
         _ = try? await evaluate(TraeJS.clickStop)
         await refreshState()
     }
 
     func selectSession(at index: Int) async {
         guard state.isConnected else { return }
-        _ = try? await evaluate(TraeJS.clickSession(index: index))
+        if let raw = try? await evaluate(TraeJS.sessionRect(index: index)),
+           let data = raw.data(using: .utf8),
+           let rect = try? JSONDecoder().decode(FocusResult.self, from: data),
+           rect.ok, let x = rect.x, let y = rect.y {
+            let click: [String: Any] = ["x": x, "y": y, "button": "left", "clickCount": 1]
+            var press = click; press["type"] = "mousePressed"
+            var release = click; release["type"] = "mouseReleased"
+            _ = try? await cdp.send("Input.dispatchMouseEvent", press, timeout: 5)
+            _ = try? await cdp.send("Input.dispatchMouseEvent", release, timeout: 5)
+        } else {
+            _ = try? await evaluate(TraeJS.clickSession(index: index))
+        }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        await refreshState()
+        await refreshSessions()
+    }
+
+    func clickSuggestion(at index: Int) async {
+        guard state.isConnected else { return }
+        _ = try? await evaluate(TraeJS.clickFollowup(index: index))
         await refreshState()
         await refreshSessions()
     }
@@ -288,8 +339,9 @@ final class TraeBridge: ObservableObject {
         pageTitle = wire.title ?? pageTitle
         let incoming = wire.messages ?? []
         lastWireMessages = incoming
+        suggestions = wire.followups ?? []
 
-        messages = incoming.enumerated().map { index, item in
+        let updated = incoming.enumerated().map { index, item in
             ChatMessage(
                 id: "\(index)",
                 role: resolveRole(item),
@@ -297,16 +349,19 @@ final class TraeBridge: ObservableObject {
                 images: (item.images ?? []).map { imageCache[$0] ?? $0 }
             )
         }
+        // 内容没变就不刷新，避免长聊天每 0.9 秒重绘导致卡顿。
+        if updated != messages {
+            messages = updated
+        }
 
         let lastText = incoming.last?.text ?? ""
         if lastText != previousLastText {
             previousLastText = lastText
-            if wire.stop == true { isStreaming = true }
+            streamGraceUntil = Date().addingTimeInterval(2)
         }
-        if wire.stop == true {
-            isStreaming = true
-        } else if isStreaming && lastText == previousLastText {
-            isStreaming = false
+        let busy = wire.stop == true || Date() < streamGraceUntil
+        if busy != isStreaming {
+            isStreaming = busy
         }
     }
 
@@ -418,6 +473,7 @@ private struct WireMessage: Decodable {
 private struct WireState: Decodable {
     let messages: [WireMessage]?
     let stop: Bool?
+    let followups: [String]?
     let title: String?
     let url: String?
     let error: String?

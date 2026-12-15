@@ -1,10 +1,9 @@
 import Foundation
 
 /// 注入到 TRAE 工作台 DOM 里执行的脚本。
-/// 选择器来自真实页面探测：聊天区 .turn / .user-message__text-content / .turn__agent-message，
-/// 输入框 .chat-input-v2-input-box-editable，发送按钮 button.chat-input-v2-send-button。
 enum TraeJS {
 
+    /// 只取真正的回答正文（markdown-renderer），过滤掉文件卡片、命令卡片、思考过程、消耗统计等界面噪音。
     static let readState = #"""
     (function () {
       try {
@@ -19,37 +18,70 @@ enum TraeJS {
           if (userText) {
             messages.push({ id: 't' + index + 'u', role: 'user', text: userText.slice(0, 6000) });
           }
+
           var agentNode = turn.querySelector('.turn__agent-message');
-          var agentText = agentNode ? (agentNode.innerText || '').trim() : '';
+          var parts = [];
+          if (agentNode) {
+            Array.prototype.slice.call(agentNode.querySelectorAll('.markdown-renderer')).forEach(function (block) {
+              var text = (block.innerText || '').trim();
+              if (text && parts.indexOf(text) < 0) parts.push(text);
+            });
+          }
+          var agentText = parts.join('\n\n');
+
+          if (!agentText && agentNode) {
+            var clone = agentNode.cloneNode(true);
+            Array.prototype.slice.call(clone.querySelectorAll(
+              '.core-toolcall-base-card, .run-command-inline, .todo-progress-container, .agent-plan-item, .thinking, .core-expandable-section, .user-message__action-buttons'
+            )).forEach(function (node) { node.remove(); });
+            agentText = (clone.innerText || '').trim();
+          }
           agentText = agentText.replace(/^TRAE\s*\n?/, '');
+
           var images = [];
-          Array.prototype.slice.call(turn.querySelectorAll('img')).forEach(function (img) {
-            var src = img.currentSrc || img.src || '';
-            var rect = img.getBoundingClientRect();
-            if (src && rect.width >= 40 && rect.height >= 40 && !img.closest('.user-message')) {
-              images.push(src);
-            }
-          });
+          if (agentNode) {
+            Array.prototype.slice.call(agentNode.querySelectorAll('img')).forEach(function (img) {
+              var src = img.currentSrc || img.src || '';
+              var rect = img.getBoundingClientRect();
+              if (src && rect.width >= 40 && rect.height >= 40 && !img.closest('.user-message')) {
+                images.push(src);
+              }
+            });
+          }
+
           if (agentText || images.length) {
             messages.push({ id: 't' + index + 'a', role: 'assistant', text: agentText.slice(0, 12000), images: images });
           }
         });
-        var busy = !!document.querySelector('.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop');
-        if (!messages.length) {
-          var root = document.querySelector('.ai-chat.chat-session');
-          var body = root ? (root.innerText || '').trim() : '';
-          if (body) {
-            messages.push({ id: 'fallback', role: 'assistant', text: body.slice(-4000) });
-          }
-        }
+
+        var busy = !!document.querySelector(
+          '.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop, .chat-input-v2-container [aria-label*="停止"], .chat-input-v2-container [aria-label*="Stop"]'
+        );
+
+        var followups = [];
+        var seen = {};
+        Array.prototype.slice.call(document.querySelectorAll(
+          '.interactive-followup-command, .interactive-followup-reply, .interactive-session-followups *, .interactive-input-followups *'
+        )).forEach(function (element) {
+          var text = (element.innerText || '').trim();
+          var rect = element.getBoundingClientRect();
+          if (!text || text.length < 2 || text.length > 100) return;
+          if (rect.width < 20 || rect.height < 12) return;
+          if (element.querySelector('.interactive-followup-command, .interactive-followup-reply')) return;
+          if (seen[text]) return;
+          seen[text] = true;
+          followups.push(text);
+        });
+
         return JSON.stringify({
           messages: messages,
           stop: busy,
+          followups: followups.slice(0, 8),
           title: document.title,
           url: location.href
         });
       } catch (e) {
-        return JSON.stringify({ messages: [], stop: false, error: String(e) });
+        return JSON.stringify({ messages: [], stop: false, followups: [], error: String(e) });
       }
     })()
     """#
@@ -94,7 +126,9 @@ enum TraeJS {
     static let clickStop = #"""
     (function () {
       try {
-        var node = document.querySelector('.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop');
+        var node = document.querySelector(
+          '.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop, .chat-input-v2-container [aria-label*="停止"]'
+        );
         if (!node) return 'false';
         var target = node.closest('button') || node;
         target.click();
@@ -105,24 +139,39 @@ enum TraeJS {
     })()
     """#
 
+    static let composerLength = #"""
+    (function () {
+      try {
+        var el = document.querySelector('.chat-input-v2-input-box-editable');
+        return JSON.stringify({ length: el ? (el.innerText || '').trim().length : -1 });
+      } catch (e) {
+        return JSON.stringify({ length: -1 });
+      }
+    })()
+    """#
+
     static let readSessions = #"""
     (function () {
       try {
-        var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item"]')).filter(function (e) {
-          return e.querySelector('[class*="task-title"]') && e.getBoundingClientRect().height > 12;
-        });
-        var out = items.slice(0, 30).map(function (e, i) {
+        var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item___"]'));
+        var out = [];
+        var seen = {};
+        items.forEach(function (e) {
           var titleNode = e.querySelector('[class*="task-title"]');
-          var timeNode = e.querySelector('[class*="task-type-wrap__time"]');
+          if (!titleNode) return;
+          var rect = e.getBoundingClientRect();
+          if (rect.height < 12) return;
+          var title = (titleNode.innerText || '').trim().slice(0, 80);
+          if (!title || seen[title]) return;
+          seen[title] = true;
           var cls = String(e.className).toLowerCase();
-          return {
-            id: 's' + i,
-            title: (titleNode ? titleNode.innerText : '').trim().slice(0, 80),
-            subtitle: (timeNode ? timeNode.innerText : '').trim().slice(0, 30),
-            active: /active|selected|current/.test(cls)
-          };
+          out.push({
+            id: 's' + out.length,
+            title: title,
+            active: /selected|active|current/.test(cls)
+          });
         });
-        return JSON.stringify({ sessions: out });
+        return JSON.stringify({ sessions: out.slice(0, 40) });
       } catch (e) {
         return JSON.stringify({ sessions: [], error: String(e) });
       }
@@ -133,10 +182,51 @@ enum TraeJS {
         #"""
         (function () {
           try {
-            var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item"]')).filter(function (e) {
+            var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item___"]')).filter(function (e) {
               return e.querySelector('[class*="task-title"]') && e.getBoundingClientRect().height > 12;
             });
             var el = items[\#(index)];
+            if (!el) return 'false';
+            el.click();
+            return 'true';
+          } catch (e) {
+            return 'false';
+          }
+        })()
+        """#
+    }
+
+    static func sessionRect(index: Int) -> String {
+        #"""
+        (function () {
+          try {
+            var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item___"]')).filter(function (e) {
+              return e.querySelector('[class*="task-title"]') && e.getBoundingClientRect().height > 12;
+            });
+            var el = items[\#(index)];
+            if (!el) return JSON.stringify({ ok: false });
+            var rect = el.getBoundingClientRect();
+            return JSON.stringify({ ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+          } catch (e) {
+            return JSON.stringify({ ok: false });
+          }
+        })()
+        """#
+    }
+
+    static func clickFollowup(index: Int) -> String {
+        #"""
+        (function () {
+          try {
+            var nodes = Array.prototype.slice.call(document.querySelectorAll(
+              '.interactive-followup-command, .interactive-followup-reply, .interactive-session-followups *, .interactive-input-followups *'
+            )).filter(function (e) {
+              var t = (e.innerText || '').trim();
+              var r = e.getBoundingClientRect();
+              return t && t.length >= 2 && t.length <= 100 && r.width >= 20 && r.height >= 12 &&
+                !e.querySelector('.interactive-followup-command, .interactive-followup-reply');
+            });
+            var el = nodes[\#(index)];
             if (!el) return 'false';
             el.click();
             return 'true';
@@ -156,17 +246,6 @@ enum TraeJS {
         return JSON.stringify({ credits: match ? match[1].replace(/,/g, '') : null });
       } catch (e) {
         return JSON.stringify({ credits: null });
-      }
-    })()
-    """#
-
-    static let composerLength = #"""
-    (function () {
-      try {
-        var el = document.querySelector('.chat-input-v2-input-box-editable');
-        return JSON.stringify({ length: el ? (el.innerText || '').trim().length : -1 });
-      } catch (e) {
-        return JSON.stringify({ length: -1 });
       }
     })()
     """#
@@ -204,7 +283,8 @@ enum TraeJS {
           turns: document.querySelectorAll('.turn').length,
           composer: !!document.querySelector('.chat-input-v2-input-box-editable'),
           sendButton: !!document.querySelector('button.chat-input-v2-send-button'),
-          taskItems: document.querySelectorAll('[class*="task-item"]').length
+          taskItems: document.querySelectorAll('[class*="task-item___"]').length,
+          followups: document.querySelectorAll('.interactive-followup-command, .interactive-followup-reply').length
         });
       } catch (e) {
         return JSON.stringify({ error: String(e) });

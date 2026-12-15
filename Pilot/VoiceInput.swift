@@ -58,8 +58,26 @@ final class VoiceInput: ObservableObject {
     }
 
     func stop() {
+        guard shouldRun || isRecording else { return }
         shouldRun = false
-        cleanup()
+        isRecording = false
+
+        // 先把界面立刻切回来，音频资源的收尾放到后台，避免点停止后卡一下。
+        let currentEngine = engine
+        let currentRequest = request
+        let currentTask = task
+        request = nil
+        task = nil
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            if currentEngine.isRunning {
+                currentEngine.stop()
+            }
+            currentEngine.inputNode.removeTap(onBus: 0)
+            currentRequest?.endAudio()
+            currentTask?.cancel()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     func clearError() {

@@ -9,6 +9,7 @@ struct HomeView: View {
     @State private var showSettings = false
     @State private var sendError: String?
     @State private var isSending = false
+    @State private var isNearBottom = true
     @FocusState private var inputFocused: Bool
 
     var body: some View {
@@ -18,6 +19,17 @@ struct HomeView: View {
 
             VStack(spacing: 0) {
                 topBar
+                if bridge.everConnected && !bridge.state.isConnected {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在重新连接电脑…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 6)
+                }
                 conversation
             }
             .safeAreaInset(edge: .bottom) {
@@ -26,6 +38,17 @@ struct HomeView: View {
 
             drawer
         }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if !showDrawer, value.startLocation.x < 26, value.translation.width > 70 {
+                        withAnimation(.smooth(duration: 0.24)) { showDrawer = true }
+                    } else if showDrawer, value.translation.width < -70 {
+                        withAnimation(.smooth(duration: 0.24)) { showDrawer = false }
+                    }
+                }
+        )
         .sheet(isPresented: $showSettings) {
             NavigationStack {
                 SettingsView()
@@ -139,6 +162,31 @@ struct HomeView: View {
                 .padding(.bottom, 8)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height
+                    >= geometry.contentSize.height - 140
+            } action: { _, nearBottom in
+                isNearBottom = nearBottom
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !isNearBottom {
+                    Button {
+                        withAnimation(.smooth(duration: 0.2)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 42, height: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .pilotGlass(Circle(), interactive: true)
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+                }
+            }
             .onChange(of: bridge.messages.last?.text) { _, _ in
                 scrollDown(proxy)
             }
@@ -149,7 +197,8 @@ struct HomeView: View {
     }
 
     private func scrollDown(_ proxy: ScrollViewProxy) {
-        withAnimation(.smooth(duration: 0.2)) {
+        guard isNearBottom else { return }
+        withAnimation(.smooth(duration: 0.18)) {
             proxy.scrollTo("bottom", anchor: .bottom)
         }
     }
@@ -158,6 +207,29 @@ struct HomeView: View {
 
     private var composer: some View {
         VStack(spacing: 8) {
+            if !bridge.suggestions.isEmpty && !bridge.isStreaming {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(bridge.suggestions.indices, id: \.self) { index in
+                            Button {
+                                Task { await bridge.clickSuggestion(at: index) }
+                            } label: {
+                                Text(bridge.suggestions[index])
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 15)
+                                    .padding(.vertical, 9)
+                            }
+                            .buttonStyle(.plain)
+                            .pilotGlass(Capsule(), interactive: true)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
+                }
+            }
+
             if voice.isRecording {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform")
@@ -200,6 +272,7 @@ struct HomeView: View {
     private var primaryIcon: String {
         if voice.isRecording { return "stop.fill" }
         if isSending { return "ellipsis" }
+        if bridge.isStreaming { return "stop.fill" }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "mic.fill" }
         return "arrow.up"
     }
@@ -207,6 +280,7 @@ struct HomeView: View {
     private var canPrimary: Bool {
         if voice.isRecording { return true }
         if isSending { return false }
+        if bridge.isStreaming { return true }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return bridge.state.isConnected
     }
@@ -214,6 +288,10 @@ struct HomeView: View {
     private func primaryAction() {
         if voice.isRecording {
             voice.stop()
+            return
+        }
+        if bridge.isStreaming {
+            Task { await bridge.stopGenerating() }
             return
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -229,14 +307,15 @@ struct HomeView: View {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
         closeKeyboard()
+        draft = ""
         isSending = true
         Task {
             do {
                 try await bridge.sendPrompt(text)
-                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
-                    draft = ""
-                }
             } catch {
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    draft = text
+                }
                 sendError = error.localizedDescription
             }
             isSending = false
