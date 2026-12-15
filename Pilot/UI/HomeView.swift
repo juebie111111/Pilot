@@ -403,8 +403,10 @@ private struct DrawerPanel: View {
         }
         .frame(width: UIScreen.main.bounds.width * 0.92)
         .frame(maxHeight: .infinity)
-        .background(Color(.systemBackground))
-        .ignoresSafeArea(edges: .vertical)
+        .background(
+            Color(.systemBackground)
+                .ignoresSafeArea()
+        )
     }
 }
 
