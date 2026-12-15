@@ -1,63 +1,42 @@
 import Foundation
 
 /// 注入到 TRAE 工作台 DOM 里执行的脚本。
-/// 选择器采用「多组候选 + 可见性过滤」，等完成 DOM 探测定稿后只需改这里。
+/// 选择器来自真实页面探测：聊天区 .turn / .user-message__text-content / .turn__agent-message，
+/// 输入框 .chat-input-v2-input-box-editable，发送按钮 button.chat-input-v2-send-button。
 enum TraeJS {
 
-    /// 读取当前对话：消息列表、是否正在生成、页面信息。
     static let readState = #"""
     (function () {
       try {
-        function visible(e) {
-          var r = e.getBoundingClientRect();
-          return r.width > 40 && r.height > 6 && getComputedStyle(e).visibility !== 'hidden';
+        var turns = Array.prototype.slice.call(document.querySelectorAll('.ai-chat.chat-session .turn'));
+        if (!turns.length) {
+          turns = Array.prototype.slice.call(document.querySelectorAll('.turn'));
         }
-        function pick(selectors, scope) {
-          for (var s = 0; s < selectors.length; s++) {
-            var nodes = Array.prototype.slice.call((scope || document).querySelectorAll(selectors[s])).filter(visible);
-            if (nodes.length) return nodes;
-          }
-          return [];
-        }
-        var roots = pick([
-          '[class*="interactive-session"]',
-          '[class*="chat-container"]',
-          '[class*="chat-editor"]',
-          '[class*="chat"]'
-        ]);
-        var root = roots.length ? roots[0] : document.body;
-        var items = pick([
-          '[class*="chat-message"]',
-          '[class*="message-container"]',
-          '[class*="interactive-item"]',
-          '[class*="chat-row"]',
-          '.monaco-list-row'
-        ], root);
-        items = items.filter(function (e) {
-          return !items.some(function (other) { return other !== e && e.contains(other); });
-        });
         var messages = [];
-        items.forEach(function (e, i) {
-          var text = (e.innerText || '').trim();
-          if (!text) return;
-          var cls = String((e.className || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('data-testid') || '')).toLowerCase();
-          var role = 'unknown';
-          if (/user|human|prompt/.test(cls)) role = 'user';
-          else if (/assistant|agent|response|answer/.test(cls)) role = 'assistant';
-          messages.push({ id: 'm' + i, role: role, text: text.slice(0, 6000) });
+        turns.forEach(function (turn, index) {
+          var userNode = turn.querySelector('.user-message__text-content, .user-message-query-text');
+          var userText = userNode ? (userNode.innerText || '').trim() : '';
+          if (userText) {
+            messages.push({ id: 't' + index + 'u', role: 'user', text: userText.slice(0, 6000) });
+          }
+          var agentNode = turn.querySelector('.turn__agent-message');
+          var agentText = agentNode ? (agentNode.innerText || '').trim() : '';
+          agentText = agentText.replace(/^TRAE\s*\n?/, '');
+          if (agentText) {
+            messages.push({ id: 't' + index + 'a', role: 'assistant', text: agentText.slice(0, 12000) });
+          }
         });
-        var buttons = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], a.action-label'));
-        var stop = buttons.some(function (b) {
-          var label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.className || '')).toLowerCase();
-          return /停止|stop|cancel/.test(label) && b.offsetParent !== null;
-        });
+        var busy = !!document.querySelector('.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop');
         if (!messages.length) {
-          var body = (root.innerText || '').trim();
-          if (body) messages.push({ id: 'fallback', role: 'assistant', text: body.slice(-6000) });
+          var root = document.querySelector('.ai-chat.chat-session');
+          var body = root ? (root.innerText || '').trim() : '';
+          if (body) {
+            messages.push({ id: 'fallback', role: 'assistant', text: body.slice(-4000) });
+          }
         }
         return JSON.stringify({
           messages: messages,
-          stop: stop,
+          stop: busy,
           title: document.title,
           url: location.href
         });
@@ -67,24 +46,14 @@ enum TraeJS {
     })()
     """#
 
-    /// 聚焦对话输入框，返回输入框中心坐标（用于真实鼠标点击）。
     static let focusComposer = #"""
     (function () {
       try {
-        var selectors = [
-          '[class*="chat-input"] textarea',
-          '[class*="chat-input"] [contenteditable="true"]',
-          '[class*="interactive-input"] textarea',
-          '[class*="interactive-input"] [contenteditable="true"]',
-          '[class*="chat"] textarea',
-          '[class*="chat"] [contenteditable="true"]',
-          'textarea'
-        ];
-        var el = null;
-        for (var i = 0; i < selectors.length && !el; i++) {
-          var list = Array.prototype.slice.call(document.querySelectorAll(selectors[i])).filter(function (e) {
+        var el = document.querySelector('.chat-input-v2-input-box-editable');
+        if (!el) {
+          var list = Array.prototype.slice.call(document.querySelectorAll('[contenteditable="true"]')).filter(function (e) {
             var r = e.getBoundingClientRect();
-            return r.width > 80 && r.height > 10 && getComputedStyle(e).visibility !== 'hidden';
+            return r.width > 200 && r.height > 16;
           });
           if (list.length) el = list[list.length - 1];
         }
@@ -98,41 +67,52 @@ enum TraeJS {
     })()
     """#
 
-    /// 点击「停止生成」按钮。
-    static let clickStop = #"""
+    static let clickSend = #"""
     (function () {
-      var nodes = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], a.action-label'));
-      for (var i = 0; i < nodes.length; i++) {
-        var n = nodes[i];
-        var label = ((n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('title') || '') + ' ' + (n.className || '')).toLowerCase();
-        if (/停止|stop|cancel/.test(label) && n.offsetParent !== null) {
-          n.click();
-          return 'true';
+      try {
+        var button = document.querySelector('button.chat-input-v2-send-button');
+        if (!button) return JSON.stringify({ ok: false, reason: 'no-button' });
+        if (String(button.className).indexOf('disabled') >= 0) {
+          return JSON.stringify({ ok: false, reason: 'disabled' });
         }
+        button.click();
+        return JSON.stringify({ ok: true });
+      } catch (e) {
+        return JSON.stringify({ ok: false, reason: String(e) });
       }
-      return 'false';
     })()
     """#
 
-    /// 读取左侧任务/会话列表（启发式，DOM 探测定稿后替换）。
+    static let clickStop = #"""
+    (function () {
+      try {
+        var node = document.querySelector('.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop');
+        if (!node) return 'false';
+        var target = node.closest('button') || node;
+        target.click();
+        return 'true';
+      } catch (e) {
+        return 'false';
+      }
+    })()
+    """#
+
     static let readSessions = #"""
     (function () {
       try {
-        var rows = Array.prototype.slice.call(document.querySelectorAll(
-          '[class*="task"] .monaco-list-row, [class*="session"] .monaco-list-row, [class*="history"] .monaco-list-row'
-        ));
-        var out = [];
-        rows.forEach(function (e, i) {
-          var text = (e.innerText || '').trim();
-          if (!text) return;
-          var active = /active|selected|focused/.test(String(e.className || '').toLowerCase()) || e.getAttribute('aria-selected') === 'true';
-          var lines = text.split('\n').filter(function (l) { return l.trim().length > 0; });
-          out.push({
+        var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item"]')).filter(function (e) {
+          return e.querySelector('[class*="task-title"]') && e.getBoundingClientRect().height > 12;
+        });
+        var out = items.slice(0, 30).map(function (e, i) {
+          var titleNode = e.querySelector('[class*="task-title"]');
+          var timeNode = e.querySelector('[class*="task-type-wrap__time"]');
+          var cls = String(e.className).toLowerCase();
+          return {
             id: 's' + i,
-            title: (lines[0] || text).slice(0, 80),
-            subtitle: (lines[1] || '').slice(0, 60),
-            active: active
-          });
+            title: (titleNode ? titleNode.innerText : '').trim().slice(0, 80),
+            subtitle: (timeNode ? timeNode.innerText : '').trim().slice(0, 30),
+            active: /active|selected|current/.test(cls)
+          };
         });
         return JSON.stringify({ sessions: out });
       } catch (e) {
@@ -141,58 +121,47 @@ enum TraeJS {
     })()
     """#
 
-    /// 点击左侧第 index 个任务/会话。
     static func clickSession(index: Int) -> String {
         #"""
         (function () {
           try {
-            var rows = Array.prototype.slice.call(document.querySelectorAll(
-              '[class*="task"] .monaco-list-row, [class*="session"] .monaco-list-row, [class*="history"] .monaco-list-row'
-            ));
-            var row = rows[\#(index)];
-            if (!row) return JSON.stringify({ ok: false });
-            row.click();
-            return JSON.stringify({ ok: true });
+            var items = Array.prototype.slice.call(document.querySelectorAll('[class*="task-item"]')).filter(function (e) {
+              return e.querySelector('[class*="task-title"]') && e.getBoundingClientRect().height > 12;
+            });
+            var el = items[\#(index)];
+            if (!el) return 'false';
+            el.click();
+            return 'true';
           } catch (e) {
-            return JSON.stringify({ ok: false });
+            return 'false';
           }
         })()
         """#
     }
 
-    /// 读取右上角/状态栏里的积分余额。
     static let readCredits = #"""
     (function () {
       try {
-        var nodes = document.querySelectorAll('div, span, a, button');
-        var found = null;
-        for (var i = 0; i < nodes.length && i < 5000; i++) {
-          var n = nodes[i];
-          if (n.children.length > 3) continue;
-          var t = (n.innerText || '').trim();
-          if (!t || t.length > 40) continue;
-          if (/积分|credits?/i.test(t)) {
-            var m = t.match(/([\d,]+(?:\.\d+)?)/);
-            if (m) found = m[1].replace(/,/g, '');
-          }
-        }
-        return JSON.stringify({ credits: found });
+        var node = document.querySelector('.icube-titlebar-cn-free-upgrade-button, [class*="credits"]');
+        var text = node ? (node.innerText || '').trim() : '';
+        var match = text.match(/([\d,]+(?:\.\d+)?)/);
+        return JSON.stringify({ credits: match ? match[1].replace(/,/g, '') : null });
       } catch (e) {
         return JSON.stringify({ credits: null });
       }
     })()
     """#
 
-    /// 页面自检，用于设置页的「连接诊断」。
     static let diagnose = #"""
     (function () {
       try {
         return JSON.stringify({
           title: document.title,
           url: location.href,
-          textareas: document.querySelectorAll('textarea').length,
-          editables: document.querySelectorAll('[contenteditable="true"]').length,
-          buttons: document.querySelectorAll('button, [role="button"]').length
+          turns: document.querySelectorAll('.turn').length,
+          composer: !!document.querySelector('.chat-input-v2-input-box-editable'),
+          sendButton: !!document.querySelector('button.chat-input-v2-send-button'),
+          taskItems: document.querySelectorAll('[class*="task-item"]').length
         });
       } catch (e) {
         return JSON.stringify({ error: String(e) });

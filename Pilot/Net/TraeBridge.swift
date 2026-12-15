@@ -177,8 +177,18 @@ final class TraeBridge: ObservableObject {
         _ = try await cdp.send("Input.dispatchMouseEvent", press, timeout: 5)
         _ = try await cdp.send("Input.dispatchMouseEvent", release, timeout: 5)
         _ = try await cdp.send("Input.insertText", ["text": trimmed], timeout: 5)
-        try await Task.sleep(nanoseconds: 150_000_000)
-        try await pressEnter()
+        try await Task.sleep(nanoseconds: 220_000_000)
+
+        var sent = false
+        if let json = try? await evaluate(TraeJS.clickSend),
+           let data = json.data(using: .utf8),
+           let result = try? JSONDecoder().decode(ClickResult.self, from: data),
+           result.ok {
+            sent = true
+        }
+        if !sent {
+            try await pressEnter()
+        }
 
         lastSentPrompt = trimmed
         messages.append(ChatMessage(id: "local", role: .user, text: trimmed))
@@ -339,6 +349,11 @@ private struct FocusResult: Decodable {
     let ok: Bool
     let x: Double?
     let y: Double?
+}
+
+private struct ClickResult: Decodable {
+    let ok: Bool
+    let reason: String?
 }
 
 private struct WireMessage: Decodable {
