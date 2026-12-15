@@ -32,6 +32,10 @@
 	<string>UIStatusBarStyleDefault</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Pilot 需要访问局域网，才能连接同一 Wi-Fi 下电脑上的 TRAE。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Pilot 使用麦克风把你说的话变成发给 TRAE 的指令。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Pilot 使用 iOS 自带的语音识别，把语音实时转成文字。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

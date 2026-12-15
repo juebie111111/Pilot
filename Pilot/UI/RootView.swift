@@ -8,7 +8,7 @@ struct RootView: View {
             Color(.systemGroupedBackground).ignoresSafeArea()
             switch bridge.state {
             case .connected:
-                MainView()
+                HomeView()
             case .connecting:
                 ConnectingView()
             default:
@@ -16,6 +16,7 @@ struct RootView: View {
             }
         }
         .environmentObject(bridge)
+        .preferredColorScheme(.light)
         .animation(.smooth(duration: 0.25), value: bridge.state)
         .task {
             if bridge.state == .disconnected, !bridge.normalizedHost.isEmpty {

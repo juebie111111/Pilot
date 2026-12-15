@@ -50,6 +50,7 @@ final class TraeBridge: ObservableObject {
     @Published private(set) var isStreaming = false
     @Published private(set) var pageTitle = ""
     @Published private(set) var diagnostics = ""
+    @Published private(set) var credits = ""
     @Published var host: String = ""
     @Published var port: String = "9222"
 
@@ -209,6 +210,7 @@ final class TraeBridge: ObservableObject {
                 self.tick += 1
                 if self.tick % 6 == 0 {
                     await self.refreshSessions()
+                    await self.refreshCredits()
                 }
                 try? await Task.sleep(nanoseconds: 900_000_000)
             }
@@ -237,6 +239,15 @@ final class TraeBridge: ObservableObject {
         guard let wire = decode(WireSessions.self, from: json) else { return }
         sessions = (wire.sessions ?? []).map {
             TraeSession(id: $0.id, title: $0.title, subtitle: $0.subtitle ?? "", isActive: $0.active ?? false)
+        }
+    }
+
+    func refreshCredits() async {
+        guard state.isConnected else { return }
+        guard let json = try? await evaluate(TraeJS.readCredits) else { return }
+        guard let wire = decode(WireCredits.self, from: json) else { return }
+        if let value = wire.credits, !value.isEmpty {
+            credits = value
         }
     }
 
@@ -354,4 +365,8 @@ private struct WireSession: Decodable {
     let title: String
     let subtitle: String?
     let active: Bool?
+}
+
+private struct WireCredits: Decodable {
+    let credits: String?
 }

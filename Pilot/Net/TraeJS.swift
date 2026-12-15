@@ -160,6 +160,29 @@ enum TraeJS {
         """#
     }
 
+    /// 读取右上角/状态栏里的积分余额。
+    static let readCredits = #"""
+    (function () {
+      try {
+        var nodes = document.querySelectorAll('div, span, a, button');
+        var found = null;
+        for (var i = 0; i < nodes.length && i < 5000; i++) {
+          var n = nodes[i];
+          if (n.children.length > 3) continue;
+          var t = (n.innerText || '').trim();
+          if (!t || t.length > 40) continue;
+          if (/积分|credits?/i.test(t)) {
+            var m = t.match(/([\d,]+(?:\.\d+)?)/);
+            if (m) found = m[1].replace(/,/g, '');
+          }
+        }
+        return JSON.stringify({ credits: found });
+      } catch (e) {
+        return JSON.stringify({ credits: null });
+      }
+    })()
+    """#
+
     /// 页面自检，用于设置页的「连接诊断」。
     static let diagnose = #"""
     (function () {

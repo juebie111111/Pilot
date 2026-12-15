@@ -15,3 +15,24 @@ extension View {
         }
     }
 }
+
+/// iOS 26 的 GlassEffectContainer，低版本直接返回内容。
+struct GlassEffectContainerIfAvailable<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: () -> Content
+
+    init(spacing: CGFloat = 12, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
