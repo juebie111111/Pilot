@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct HomeView: View {
     @EnvironmentObject private var bridge: TraeBridge
@@ -44,7 +45,7 @@ struct HomeView: View {
             Text(sendError ?? "")
         }
         .onChange(of: voice.transcript) { _, newValue in
-            if !newValue.isEmpty {
+            if voice.isRecording || !newValue.isEmpty {
                 draft = newValue
             }
         }
@@ -105,7 +106,7 @@ struct HomeView: View {
     private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     if bridge.messages.isEmpty {
                         ContentUnavailableView {
                             Label("还没有对话", systemImage: "bubble.left.and.text.bubble.right")
@@ -126,7 +127,7 @@ struct HomeView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.leading, 4)
+                        .padding(.leading, 2)
                         .id("typing")
                     }
                     Color.clear
@@ -134,7 +135,7 @@ struct HomeView: View {
                         .id("bottom")
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 6)
+                .padding(.top, 12)
                 .padding(.bottom, 8)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -198,14 +199,16 @@ struct HomeView: View {
 
     private var primaryIcon: String {
         if voice.isRecording { return "stop.fill" }
+        if isSending { return "ellipsis" }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "mic.fill" }
         return "arrow.up"
     }
 
     private var canPrimary: Bool {
         if voice.isRecording { return true }
+        if isSending { return false }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        return !isSending && bridge.state.isConnected
+        return bridge.state.isConnected
     }
 
     private func primaryAction() {
@@ -224,16 +227,17 @@ struct HomeView: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, !isSending else { return }
         closeKeyboard()
-        draft = ""
         isSending = true
         Task {
             do {
                 try await bridge.sendPrompt(text)
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    draft = ""
+                }
             } catch {
                 sendError = error.localizedDescription
-                if draft.isEmpty { draft = text }
             }
             isSending = false
         }
@@ -248,7 +252,7 @@ struct HomeView: View {
     @ViewBuilder
     private var drawer: some View {
         if showDrawer {
-            Color.black.opacity(0.14)
+            Color.black.opacity(0.16)
                 .ignoresSafeArea()
                 .transition(.opacity)
                 .onTapGesture {
@@ -275,94 +279,136 @@ struct HomeView: View {
     }
 }
 
+// MARK: - 会话抽屉（白底、无玻璃）
+
+private struct FilteredSession: Identifiable {
+    let index: Int
+    let session: TraeSession
+    var id: String { session.id }
+}
+
 private struct DrawerPanel: View {
     @EnvironmentObject private var bridge: TraeBridge
+    @State private var query = ""
     var onClose: () -> Void
     var onSettings: () -> Void
 
+    private var filtered: [FilteredSession] {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return bridge.sessions.enumerated().compactMap { index, session in
+            if keyword.isEmpty || session.title.localizedCaseInsensitiveContains(keyword) {
+                return FilteredSession(index: index, session: session)
+            }
+            return nil
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
             HStack {
-                Text("会话记录")
+                Text("会话")
                     .font(.title3.bold())
+                    .foregroundStyle(.primary)
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
                 }
                 .buttonStyle(.plain)
-                .pilotGlass(Circle(), interactive: true)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 22)
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
             .padding(.bottom, 10)
 
-            if bridge.sessions.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                TextField("搜索对话内容…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 42)
+            .background(
+                RoundedRectangle(cornerRadius: 21, style: .continuous)
+                    .stroke(Color(.systemGray4), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+
+            if filtered.isEmpty {
                 ContentUnavailableView {
                     Label("没有读取到会话", systemImage: "list.bullet.rectangle")
                 } description: {
-                    Text("先操作电脑上已经打开的对话")
+                    Text(query.isEmpty ? "先在电脑上打开一个对话" : "换个关键词试试")
                 }
+                .frame(maxHeight: .infinity)
             } else {
                 List {
-                    ForEach(Array(bridge.sessions.enumerated()), id: \.element.id) { index, session in
+                    ForEach(filtered) { item in
                         Button {
                             Task {
-                                await bridge.selectSession(at: index)
+                                await bridge.selectSession(at: item.index)
                                 onClose()
                             }
                         } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(session.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if !session.subtitle.isEmpty {
-                                    Text(session.subtitle)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(item.session.title)
+                                .font(.system(size: 16))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
-                        .listRowBackground(session.isActive ? Color.accentColor.opacity(0.12) : Color.clear)
+                        .buttonStyle(.plain)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+                        .listRowBackground(Color.clear)
                     }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
             }
 
-            Spacer(minLength: 0)
-
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                Label(bridge.normalizedHost, systemImage: "desktopcomputer")
-                    .font(.caption)
+            HStack(spacing: 12) {
+                Image(systemName: "desktopcomputer")
                     .foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    Button("设置", action: onSettings)
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                    Button("刷新会话") {
-                        Task { await bridge.refreshSessions() }
-                    }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
+                Text(bridge.normalizedHost.isEmpty ? "未连接" : bridge.normalizedHost)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    Task { await bridge.refreshSessions() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
                 }
+                .buttonStyle(.plain)
+                Button(action: onSettings) {
+                    Image(systemName: "gearshape")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
             }
-            .padding(18)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
         }
-        .frame(width: 312)
+        .frame(width: UIScreen.main.bounds.width * 0.92)
         .frame(maxHeight: .infinity)
-        .pilotGlass(RoundedRectangle(cornerRadius: 30, style: .continuous))
-        .padding(.leading, 10)
-        .padding(.vertical, 10)
+        .background(Color(.systemBackground))
+        .ignoresSafeArea(edges: .vertical)
     }
 }
+
+// MARK: - 消息（回答纯文字、提问小蓝气泡）
 
 private struct MessageRow: View {
     let message: ChatMessage
@@ -371,26 +417,46 @@ private struct MessageRow: View {
         switch message.role {
         case .user:
             HStack {
-                Spacer(minLength: 48)
+                Spacer(minLength: 60)
                 Text(message.text)
-                    .font(.body)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                    .pilotGlass(Capsule(), interactive: true)
+                    .font(.system(size: 16))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(Color(red: 0.91, green: 0.94, blue: 0.99))
+                    )
             }
         case .assistant:
-            VStack(alignment: .leading, spacing: 6) {
-                Label("TRAE", systemImage: "sparkles")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(message.text)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 10) {
+                if !message.text.isEmpty {
+                    Text(message.text)
+                        .font(.system(size: 16))
+                        .foregroundStyle(.primary)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(Array(message.images.enumerated()), id: \.offset) { _, source in
+                    if let image = decodeImage(source) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 300)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
             }
-            .padding(14)
-            .pilotGlass(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func decodeImage(_ source: String) -> UIImage? {
+        guard source.hasPrefix("data:"), let comma = source.firstIndex(of: ",") else { return nil }
+        let base64 = String(source[source.index(after: comma)...])
+        guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else { return nil }
+        return UIImage(data: data)
     }
 }

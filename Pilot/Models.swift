@@ -26,6 +26,7 @@ struct ChatMessage: Identifiable, Equatable {
     let id: String
     var role: Role
     var text: String
+    var images: [String] = []
 }
 
 struct TraeSession: Identifiable, Equatable {

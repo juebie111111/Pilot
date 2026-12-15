@@ -22,8 +22,16 @@ enum TraeJS {
           var agentNode = turn.querySelector('.turn__agent-message');
           var agentText = agentNode ? (agentNode.innerText || '').trim() : '';
           agentText = agentText.replace(/^TRAE\s*\n?/, '');
-          if (agentText) {
-            messages.push({ id: 't' + index + 'a', role: 'assistant', text: agentText.slice(0, 12000) });
+          var images = [];
+          Array.prototype.slice.call(turn.querySelectorAll('img')).forEach(function (img) {
+            var src = img.currentSrc || img.src || '';
+            var rect = img.getBoundingClientRect();
+            if (src && rect.width >= 40 && rect.height >= 40 && !img.closest('.user-message')) {
+              images.push(src);
+            }
+          });
+          if (agentText || images.length) {
+            messages.push({ id: 't' + index + 'a', role: 'assistant', text: agentText.slice(0, 12000), images: images });
           }
         });
         var busy = !!document.querySelector('.chat-input-v2-container [class*="stop"], .chat-input-v2-container .codicon-debug-stop');
@@ -72,7 +80,7 @@ enum TraeJS {
       try {
         var button = document.querySelector('button.chat-input-v2-send-button');
         if (!button) return JSON.stringify({ ok: false, reason: 'no-button' });
-        if (String(button.className).indexOf('disabled') >= 0) {
+        if (button.disabled || String(button.className).indexOf('disabled') >= 0) {
           return JSON.stringify({ ok: false, reason: 'disabled' });
         }
         button.click();
@@ -151,6 +159,41 @@ enum TraeJS {
       }
     })()
     """#
+
+    static let composerLength = #"""
+    (function () {
+      try {
+        var el = document.querySelector('.chat-input-v2-input-box-editable');
+        return JSON.stringify({ length: el ? (el.innerText || '').trim().length : -1 });
+      } catch (e) {
+        return JSON.stringify({ length: -1 });
+      }
+    })()
+    """#
+
+    static func fetchImageDataURL(_ source: String) -> String {
+        let quoted: String
+        if let data = try? JSONEncoder().encode(source), let text = String(data: data, encoding: .utf8) {
+            quoted = text
+        } else {
+            quoted = "\"\""
+        }
+        return """
+        (async function () {
+          try {
+            var response = await fetch(\(quoted), { credentials: 'include' });
+            var blob = await response.blob();
+            return await new Promise(function (resolve) {
+              var reader = new FileReader();
+              reader.onloadend = function () { resolve(reader.result || ''); };
+              reader.readAsDataURL(blob);
+            });
+          } catch (e) {
+            return '';
+          }
+        })()
+        """
+    }
 
     static let diagnose = #"""
     (function () {

@@ -60,6 +60,8 @@ final class TraeBridge: ObservableObject {
     private var attempt = 0
     private var previousLastText = ""
     private var lastSentPrompt = ""
+    private var imageCache: [String: String] = [:]
+    private var lastWireMessages: [WireMessage] = []
     private let defaults = UserDefaults.standard
 
     init() {
@@ -177,17 +179,29 @@ final class TraeBridge: ObservableObject {
         _ = try await cdp.send("Input.dispatchMouseEvent", press, timeout: 5)
         _ = try await cdp.send("Input.dispatchMouseEvent", release, timeout: 5)
         _ = try await cdp.send("Input.insertText", ["text": trimmed], timeout: 5)
-        try await Task.sleep(nanoseconds: 220_000_000)
 
         var sent = false
-        if let json = try? await evaluate(TraeJS.clickSend),
-           let data = json.data(using: .utf8),
-           let result = try? JSONDecoder().decode(ClickResult.self, from: data),
-           result.ok {
-            sent = true
+        for _ in 0..<9 {
+            try await Task.sleep(nanoseconds: 180_000_000)
+            if let json = try? await evaluate(TraeJS.clickSend),
+               let data = json.data(using: .utf8),
+               let result = try? JSONDecoder().decode(ClickResult.self, from: data),
+               result.ok {
+                sent = true
+                break
+            }
+            if Task.isCancelled { break }
         }
         if !sent {
             try await pressEnter()
+        }
+
+        try await Task.sleep(nanoseconds: 650_000_000)
+        if let json = try? await evaluate(TraeJS.composerLength),
+           let data = json.data(using: .utf8),
+           let result = try? JSONDecoder().decode(ComposerLength.self, from: data),
+           result.length > 0 {
+            throw CDPError.rpc("消息没有发到电脑上，请再点一次发送")
         }
 
         lastSentPrompt = trimmed
@@ -238,6 +252,7 @@ final class TraeBridge: ObservableObject {
             guard let json = try await evaluate(TraeJS.readState),
                   let wire = decode(WireState.self, from: json) else { return }
             apply(wire)
+            await resolveImages()
         } catch {
             // 单次读取失败不打断连接
         }
@@ -272,9 +287,15 @@ final class TraeBridge: ObservableObject {
     private func apply(_ wire: WireState) {
         pageTitle = wire.title ?? pageTitle
         let incoming = wire.messages ?? []
+        lastWireMessages = incoming
 
         messages = incoming.enumerated().map { index, item in
-            ChatMessage(id: "\(index)", role: resolveRole(item), text: item.text)
+            ChatMessage(
+                id: "\(index)",
+                role: resolveRole(item),
+                text: item.text,
+                images: (item.images ?? []).map { imageCache[$0] ?? $0 }
+            )
         }
 
         let lastText = incoming.last?.text ?? ""
@@ -286,6 +307,33 @@ final class TraeBridge: ObservableObject {
             isStreaming = true
         } else if isStreaming && lastText == previousLastText {
             isStreaming = false
+        }
+    }
+
+    /// 把回答里的图片转成 data URL，这样手机上就能直接显示电脑截图。
+    private func resolveImages() async {
+        let pending = Set(lastWireMessages.flatMap { $0.images ?? [] })
+            .filter { !$0.hasPrefix("data:") && imageCache[$0] == nil }
+        guard !pending.isEmpty else { return }
+
+        var fetched = false
+        for source in pending {
+            if imageCache.count >= 16 { break }
+            if let raw = try? await evaluate(TraeJS.fetchImageDataURL(source), timeout: 25),
+               let value = raw, value.hasPrefix("data:") {
+                imageCache[source] = value
+                fetched = true
+            }
+        }
+        guard fetched else { return }
+
+        messages = lastWireMessages.enumerated().map { index, item in
+            ChatMessage(
+                id: "\(index)",
+                role: resolveRole(item),
+                text: item.text,
+                images: (item.images ?? []).map { imageCache[$0] ?? $0 }
+            )
         }
     }
 
@@ -356,10 +404,15 @@ private struct ClickResult: Decodable {
     let reason: String?
 }
 
+private struct ComposerLength: Decodable {
+    let length: Int
+}
+
 private struct WireMessage: Decodable {
     let id: String
     let role: String
     let text: String
+    let images: [String]?
 }
 
 private struct WireState: Decodable {
