@@ -320,8 +320,8 @@ final class TraeBridge: ObservableObject {
         for source in pending {
             if imageCache.count >= 16 { break }
             if let raw = try? await evaluate(TraeJS.fetchImageDataURL(source), timeout: 25),
-               let value = raw, value.hasPrefix("data:") {
-                imageCache[source] = value
+               raw.hasPrefix("data:") {
+                imageCache[source] = raw
                 fetched = true
             }
         }

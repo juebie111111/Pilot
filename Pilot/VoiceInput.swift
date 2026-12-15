@@ -38,7 +38,7 @@ final class VoiceInput: ObservableObject {
         do {
             let audioSession = AVAudioSession.sharedInstance()
             try audioSession.setCategory(.record, mode: .measurement,
-                                         options: [.duckOthers, .allowBluetooth])
+                                         options: [.duckOthers, .allowBluetoothHFP])
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 
             let inputNode = engine.inputNode
