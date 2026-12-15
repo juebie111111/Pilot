@@ -1,0 +1,342 @@
+import Foundation
+
+struct CDPTarget: Decodable {
+    let id: String
+    let type: String?
+    let title: String?
+    let url: String?
+    let webSocketDebuggerUrl: String?
+}
+
+enum TraeDiscovery {
+    static func targets(host: String, port: Int) async throws -> [CDPTarget] {
+        guard let url = URL(string: "http://\(host):\(port)/json/list") else {
+            throw CDPError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw CDPError.rpc("电脑返回 HTTP \(http.statusCode)，请确认遥控模式已启动")
+            }
+            return try JSONDecoder().decode([CDPTarget].self, from: data)
+        } catch let error as CDPError {
+            throw error
+        } catch {
+            throw CDPError.rpc("连不上 \(host):\(port)。请确认手机和电脑在同一个 Wi-Fi，且电脑上已经运行遥控模式")
+        }
+    }
+
+    static func pick(_ targets: [CDPTarget]) -> CDPTarget? {
+        let pages = targets.filter { !($0.webSocketDebuggerUrl ?? "").isEmpty }
+        if let workbench = pages.first(where: { ($0.url ?? "").contains("workbench") }) {
+            return workbench
+        }
+        if let trae = pages.first(where: { ($0.title ?? "").localizedCaseInsensitiveContains("trae") }) {
+            return trae
+        }
+        return pages.first
+    }
+}
+
+@MainActor
+final class TraeBridge: ObservableObject {
+    @Published private(set) var state: ConnectionState = .disconnected
+    @Published private(set) var messages: [ChatMessage] = []
+    @Published private(set) var sessions: [TraeSession] = []
+    @Published private(set) var isStreaming = false
+    @Published private(set) var pageTitle = ""
+    @Published private(set) var diagnostics = ""
+    @Published var host: String = ""
+    @Published var port: String = "9222"
+
+    private let cdp = CDPClient()
+    private var pollTask: Task<Void, Never>?
+    private var tick = 0
+    private var previousLastText = ""
+    private var lastSentPrompt = ""
+    private let defaults = UserDefaults.standard
+
+    init() {
+        host = defaults.string(forKey: "pilot.host") ?? ""
+        port = defaults.string(forKey: "pilot.port") ?? "9222"
+        cdp.onDisconnect = { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.state.isConnected else { return }
+                self.stopPolling()
+                self.state = .failed(error?.localizedDescription ?? "电脑端的连接已断开")
+            }
+        }
+    }
+
+    // MARK: - 连接
+
+    var normalizedHost: String {
+        var value = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        value = value.replacingOccurrences(of: "http://", with: "")
+        value = value.replacingOccurrences(of: "https://", with: "")
+        value = value.replacingOccurrences(of: "ws://", with: "")
+        if let slash = value.firstIndex(of: "/") {
+            value = String(value[value.startIndex..<slash])
+        }
+        if let colon = value.lastIndex(of: ":"), value.filter({ $0 == ":" }).count == 1 {
+            value = String(value[value.startIndex..<colon])
+        }
+        return value
+    }
+
+    var portValue: Int {
+        Int(port.trimmingCharacters(in: .whitespaces)) ?? 9222
+    }
+
+    func connect() async {
+        guard !state.isBusy else { return }
+        stopPolling()
+        cdp.disconnect()
+
+        let targetHost = normalizedHost
+        guard !targetHost.isEmpty else {
+            state = .failed("先填写电脑的 IP 地址")
+            return
+        }
+
+        saveSettings()
+        state = .connecting
+        messages = []
+        previousLastText = ""
+        lastSentPrompt = ""
+
+        do {
+            let targets = try await TraeDiscovery.targets(host: targetHost, port: portValue)
+            guard let target = TraeDiscovery.pick(targets) else {
+                throw CDPError.rpc("TRAE 已启动，但没有找到可控制的页面")
+            }
+            guard var wsString = target.webSocketDebuggerUrl, let parsed = URL(string: wsString) else {
+                throw CDPError.rpc("没有拿到可用的调试地址")
+            }
+            if var components = URLComponents(url: parsed, resolvingAgainstBaseURL: false) {
+                components.host = targetHost
+                components.port = portValue
+                wsString = components.url?.absoluteString ?? wsString
+            }
+            guard let wsURL = URL(string: wsString) else { throw CDPError.badURL }
+
+            try await cdp.connect(to: wsURL)
+            state = .connected
+            pageTitle = target.title ?? "TRAE"
+            startPolling()
+            await refreshState()
+        } catch {
+            cdp.disconnect()
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    func disconnect() {
+        stopPolling()
+        cdp.disconnect()
+        state = .disconnected
+    }
+
+    func saveSettings() {
+        defaults.set(host, forKey: "pilot.host")
+        defaults.set(port, forKey: "pilot.port")
+    }
+
+    // MARK: - 发送
+
+    func sendPrompt(_ text: String) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard state.isConnected else { throw CDPError.notConnected }
+
+        guard let focusJSON = try await evaluate(TraeJS.focusComposer),
+              let focus = decode(FocusResult.self, from: focusJSON),
+              focus.ok, let x = focus.x, let y = focus.y else {
+            throw CDPError.rpc("没有找到 TRAE 的输入框，请确认电脑上对话面板已经打开")
+        }
+
+        let click: [String: Any] = ["x": x, "y": y, "button": "left", "clickCount": 1]
+        var press = click; press["type"] = "mousePressed"
+        var release = click; release["type"] = "mouseReleased"
+        _ = try await cdp.send("Input.dispatchMouseEvent", press, timeout: 5)
+        _ = try await cdp.send("Input.dispatchMouseEvent", release, timeout: 5)
+        _ = try await cdp.send("Input.insertText", ["text": trimmed], timeout: 5)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try await pressEnter()
+
+        lastSentPrompt = trimmed
+        messages.append(ChatMessage(id: "local", role: .user, text: trimmed))
+        isStreaming = true
+        await refreshState()
+    }
+
+    func stopGenerating() async {
+        guard state.isConnected else { return }
+        _ = try? await evaluate(TraeJS.clickStop)
+        await refreshState()
+    }
+
+    func selectSession(at index: Int) async {
+        guard state.isConnected else { return }
+        _ = try? await evaluate(TraeJS.clickSession(index: index))
+        await refreshState()
+        await refreshSessions()
+    }
+
+    // MARK: - 轮询
+
+    private func startPolling() {
+        stopPolling()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshState()
+                try? await Task.sleep(nanoseconds: 900_000_000)
+            }
+        }
+    }
+
+    private func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func refreshState() async {
+        guard state.isConnected else { return }
+        do {
+            guard let json = try await evaluate(TraeJS.readState),
+                  let wire = decode(WireState.self, from: json) else { return }
+            apply(wire)
+        } catch {
+            // 单次读取失败不打断连接
+        }
+    }
+
+    func refreshSessions() async {
+        guard state.isConnected else { return }
+        guard let json = try? await evaluate(TraeJS.readSessions) else { return }
+        guard let wire = decode(WireSessions.self, from: json) else { return }
+        sessions = (wire.sessions ?? []).map {
+            TraeSession(id: $0.id, title: $0.title, subtitle: $0.subtitle ?? "", isActive: $0.active ?? false)
+        }
+    }
+
+    func runDiagnostics() async {
+        do {
+            diagnostics = try await evaluate(TraeJS.diagnose) ?? "没有返回内容"
+        } catch {
+            diagnostics = error.localizedDescription
+        }
+    }
+
+    private func apply(_ wire: WireState) {
+        pageTitle = wire.title ?? pageTitle
+        let incoming = wire.messages ?? []
+
+        messages = incoming.enumerated().map { index, item in
+            ChatMessage(id: "\(index)", role: resolveRole(item), text: item.text)
+        }
+
+        let lastText = incoming.last?.text ?? ""
+        if lastText != previousLastText {
+            previousLastText = lastText
+            if wire.stop == true { isStreaming = true }
+        }
+        if wire.stop == true {
+            isStreaming = true
+        } else if isStreaming && lastText == previousLastText {
+            isStreaming = false
+        }
+    }
+
+    private func resolveRole(_ item: WireMessage) -> ChatMessage.Role {
+        switch item.role {
+        case "user":
+            return .user
+        case "assistant":
+            return .assistant
+        default:
+            let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lastSentPrompt.isEmpty && text == lastSentPrompt {
+                return .user
+            }
+            return .assistant
+        }
+    }
+
+    // MARK: - 底层
+
+    private func evaluate(_ expression: String, timeout: TimeInterval = 8) async throws -> String? {
+        let result = try await cdp.send("Runtime.evaluate", [
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": true,
+            "userGesture": true
+        ], timeout: timeout)
+
+        guard let dict = result as? [String: Any] else { return nil }
+        if let exception = dict["exceptionDetails"] as? [String: Any] {
+            let text = exception["text"] as? String ?? "页面脚本执行失败"
+            throw CDPError.rpc(text)
+        }
+        return (dict["result"] as? [String: Any])?["value"] as? String
+    }
+
+    private func pressEnter() async throws {
+        let base: [String: Any] = [
+            "windowsVirtualKeyCode": 13,
+            "nativeVirtualKeyCode": 13,
+            "key": "Enter",
+            "code": "Enter"
+        ]
+        var down = base
+        down["type"] = "keyDown"
+        down["text"] = "\r"
+        down["unmodifiedText"] = "\r"
+        var up = base
+        up["type"] = "keyUp"
+        _ = try await cdp.send("Input.dispatchKeyEvent", down, timeout: 5)
+        _ = try await cdp.send("Input.dispatchKeyEvent", up, timeout: 5)
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from json: String) -> T? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+}
+
+private struct FocusResult: Decodable {
+    let ok: Bool
+    let x: Double?
+    let y: Double?
+}
+
+private struct WireMessage: Decodable {
+    let id: String
+    let role: String
+    let text: String
+}
+
+private struct WireState: Decodable {
+    let messages: [WireMessage]?
+    let stop: Bool?
+    let title: String?
+    let url: String?
+    let error: String?
+}
+
+private struct WireSessions: Decodable {
+    let sessions: [WireSession]?
+    let error: String?
+}
+
+private struct WireSession: Decodable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let active: Bool?
+}
